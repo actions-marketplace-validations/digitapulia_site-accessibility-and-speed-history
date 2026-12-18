@@ -1,0 +1,107 @@
+name: Site accessibility and speed history
+description: Measure accessibility and speed of your pages after each deploy, keep the history, and stop the build when they get worse.
+author: Digitapulia
+branding:
+  icon: activity
+  color: blue
+inputs:
+  api-key:
+    description: Your digitapulia.tech API key, stored as a secret. When it is empty, as in a pull request from a fork, nothing is measured.
+    required: false
+    default: ''
+  site:
+    description: The address of the site you have just deployed, one of the sites your business follows, such as https://www.example.com
+    required: true
+  name:
+    description: A name for this deploy, up to 100 characters. The commit by default.
+    required: false
+    default: ${{ github.sha }}
+  wait:
+    description: Wait up to 10 minutes for the measures and print the report. With false, the step only announces the deploy.
+    required: false
+    default: 'true'
+  fail-on-worse:
+    description: Stop the build when a page has got worse than before.
+    required: false
+    default: 'true'
+outputs:
+  id:
+    description: The identifier of this deploy at digitapulia.tech.
+    value: ${{ steps.measure.outputs.id }}
+  state:
+    description: finita when the measures are done, otherwise the state they were in when the step ended.
+    value: ${{ steps.measure.outputs.state }}
+  worse:
+    description: true when a page has got worse than before.
+    value: ${{ steps.measure.outputs.worse }}
+  report:
+    description: The address of the dated report in your account.
+    value: ${{ steps.measure.outputs.report }}
+runs:
+  using: composite
+  steps:
+    - id: measure
+      shell: bash
+      env:
+        DIGITAPULIA_TECH_API_KEY: ${{ inputs.api-key }}
+        SITE: ${{ inputs.site }}
+        NAME: ${{ inputs.name }}
+        WAIT: ${{ inputs.wait }}
+        FAIL_ON_WORSE: ${{ inputs.fail-on-worse }}
+      run: |
+        if [ -z "$DIGITAPULIA_TECH_API_KEY" ]; then
+          echo "::notice title=Site accessibility and speed history::No API key reached this step, so nothing was measured. A pull request from a fork does not receive secrets. Get a key: https://digitapulia.tech/en/products/site-accessibility-and-speed-history/"
+          exit 0
+        fi
+        cartella="$RUNNER_TEMP/site-accessibility-and-speed-history"
+        mkdir -p "$cartella"
+        stato=$(curl -sS -A "digitapulia-site-accessibility-and-speed-history/1.0.0" -o "$cartella/pubblicazione.json" -w '%{http_code}' -X POST https://digitapulia.tech/api/storico-siti/pubblicazioni/ \
+          -H "Authorization: Bearer $DIGITAPULIA_TECH_API_KEY" \
+          -H "Accept-Language: en" \
+          -H "Content-Type: application/json" \
+          --data "$(jq -n --arg sito "$SITE" --arg nome "$NAME" '{sito: $sito, nome: $nome}')")
+        if [ "$stato" != 202 ]; then
+          errore=$(jq -r '.errore // empty' "$cartella/pubblicazione.json" 2>/dev/null || true)
+          case "$errore" in
+            chiave) echo "::error title=Site accessibility and speed history::digitapulia.tech did not accept the API key (401). Check the secret, or create a key in your account: https://digitapulia.tech/en/account/" ;;
+            prodotto) echo "::error title=Site accessibility and speed history::The business of this API key has not bought Site accessibility and speed history (402). Buy it here: https://digitapulia.tech/en/products/site-accessibility-and-speed-history/" ;;
+            sito-non-seguito) echo "::error title=Site accessibility and speed history::$SITE is not one of the sites your business follows (404). Add it in your account: https://digitapulia.tech/en/account/" ;;
+            sito-oltre-il-pacchetto) echo "::error title=Site accessibility and speed history::$SITE is beyond the number of sites your package covers (409). Choose a larger package in your account: https://digitapulia.tech/en/account/" ;;
+            *) echo "::error title=Site accessibility and speed history::digitapulia.tech answered $stato $errore $(jq -r '.richiesta // empty' "$cartella/pubblicazione.json" 2>/dev/null)" ;;
+          esac
+          exit 1
+        fi
+        echo "id=$(jq -r .id "$cartella/pubblicazione.json")" >> "$GITHUB_OUTPUT"
+        if [ "$WAIT" != true ]; then
+          echo "state=$(jq -r .stato "$cartella/pubblicazione.json")" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        risultato=$(jq -r .risultato "$cartella/pubblicazione.json")
+        for giro in $(seq 40); do
+          sleep 15
+          curl -sS -A "digitapulia-site-accessibility-and-speed-history/1.0.0" --fail-with-body -o "$cartella/storico.json" "$risultato" \
+            -H "Authorization: Bearer $DIGITAPULIA_TECH_API_KEY" \
+            -H "Accept-Language: en" || { echo "::error title=Site accessibility and speed history::digitapulia.tech answered $(cat "$cartella/storico.json")"; exit 1; }
+          if [ "$(jq -r .stato "$cartella/storico.json")" = finita ]; then break; fi
+        done
+        echo "state=$(jq -r .stato "$cartella/storico.json")" >> "$GITHUB_OUTPUT"
+        if [ "$(jq -r .stato "$cartella/storico.json")" != finita ]; then
+          echo "::notice title=Site accessibility and speed history::The measures were not finished after 10 minutes. The report will be in your account: $(jq -r .area "$cartella/pubblicazione.json")"
+          exit 0
+        fi
+        peggiorata=$(jq -r '.peggiorata == true' "$cartella/storico.json")
+        echo "worse=$peggiorata" >> "$GITHUB_OUTPUT"
+        echo "report=$(jq -r .rapporto "$cartella/storico.json")" >> "$GITHUB_OUTPUT"
+        {
+          echo "### Site accessibility and speed history"
+          echo
+          echo "| Page | Accessibility violations | Largest contentful paint | Worse than before |"
+          echo "|---|---|---|---|"
+          jq -r '.pagine[] | "| \(.indirizzo) | \(.violazioni // "–") | \(if .lcp then "\(.lcp) ms" else "–" end) | \(if .peggiorata then "yes" else "no" end) |"' "$cartella/storico.json"
+          echo
+          echo "[The dated report]($(jq -r .rapporto "$cartella/storico.json"))"
+        } >> "$GITHUB_STEP_SUMMARY"
+        livello=warning
+        if [ "$FAIL_ON_WORSE" = true ]; then livello=error; fi
+        jq -r --arg livello "$livello" '.pagine[] | select(.peggiorata) | "::\($livello) title=Got worse::\(.indirizzo): \(.violazioni // "–") accessibility violations, largest contentful paint \(.lcp // "–") ms"' "$cartella/storico.json"
+        if [ "$FAIL_ON_WORSE" = true ] && [ "$peggiorata" = true ]; then exit 1; fi
